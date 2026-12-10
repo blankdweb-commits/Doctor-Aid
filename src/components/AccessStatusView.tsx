@@ -1,9 +1,19 @@
-import { useEffect, useState } from 'react';
-import { signOut, type User } from 'firebase/auth';
-import { doc, onSnapshot } from 'firebase/firestore';
+import { useCallback, useEffect, useState } from 'react';
+import type { User } from '@supabase/supabase-js';
 import { Clock, LogOut, ShieldAlert } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
-import type { AccessRequestDoc } from '../services/accessService';
+import { getSupabaseClient } from '../supabase';
+import {
+  getAccessRequest,
+  mapAccessRequestRow,
+  submitAccessRequest,
+  uploadMedia,
+  type AccessRequestDoc,
+  type AccessRequestRow,
+} from '../services/accessService';
+import {
+  clearPendingVerification,
+  loadPendingVerification,
+} from '../utils/pendingVerificationStore';
 import { AuthMedia } from './AuthMedia';
 import { BasicsCommunitiesQuiz } from './BasicsCommunitiesQuiz';
 import { VerificationGateModal } from './VerificationGateModal';
@@ -16,29 +26,91 @@ interface AccessStatusViewProps {
 export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps) {
   const [requestDoc, setRequestDoc] = useState<AccessRequestDoc | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [showResubmitModal, setShowResubmitModal] = useState(false);
 
-  useEffect(() => {
-    const docPath = `accessRequests/${user.uid}`;
-    const unsubscribe = onSnapshot(
-      doc(db, 'accessRequests', user.uid),
-      (snap) => {
-        if (snap.exists()) {
-          setRequestDoc(snap.data() as AccessRequestDoc);
-        } else {
-          setRequestDoc(null);
-        }
+  const syncAccessRequest = useCallback(async () => {
+    setLoadError(null);
+    try {
+      const existing = await getAccessRequest(user.id);
+      if (existing) {
+        await clearPendingVerification().catch(() => {});
+        setRequestDoc(existing);
         setLoading(false);
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.GET, docPath);
-      },
-    );
-    return unsubscribe;
-  }, [user.uid]);
+        return;
+      }
+
+      const draft = await loadPendingVerification().catch(() => null);
+      if (draft && user.email) {
+        const supabase = getSupabaseClient();
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
+
+        if (session?.access_token) {
+          const [photoUrl, recordingUrl] = await Promise.all([
+            uploadMedia(session.access_token, 'photo', draft.photoBlob),
+            uploadMedia(session.access_token, 'recording', draft.recordingBlob),
+          ]);
+
+          await submitAccessRequest({
+            uid: user.id,
+            email: user.email,
+            name: draft.name,
+            info: draft.info,
+            photoUrl,
+            recordingUrl,
+          });
+          await clearPendingVerification().catch(() => {});
+          const created = await getAccessRequest(user.id);
+          setRequestDoc(created);
+          setLoading(false);
+          return;
+        }
+      }
+
+      setRequestDoc(null);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Failed to load access request.');
+    } finally {
+      setLoading(false);
+    }
+  }, [user.email, user.id]);
+
+  useEffect(() => {
+    void syncAccessRequest();
+
+    const supabase = getSupabaseClient();
+    const channel = supabase
+      .channel(`access_request_${user.id}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'access_requests',
+          filter: `uid=eq.${user.id}`,
+        },
+        (payload) => {
+          if (payload.eventType === 'DELETE') {
+            setRequestDoc(null);
+            return;
+          }
+          const nextRow = payload.new as AccessRequestRow | undefined;
+          if (nextRow?.uid) {
+            setRequestDoc(mapAccessRequestRow(nextRow));
+          }
+        },
+      )
+      .subscribe();
+
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [syncAccessRequest, user.id]);
 
   const handleSignOut = async () => {
-    await signOut(auth);
+    await getSupabaseClient().auth.signOut();
     onResetToBook();
   };
 
@@ -53,13 +125,45 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
     );
   }
 
+  if (loadError) {
+    return (
+      <main className="min-h-dvh w-full bg-neutral-50 flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white border border-red-200 rounded-2xl p-6 space-y-4 text-center">
+          <p className="text-sm font-medium text-red-700">{loadError}</p>
+          <div className="flex items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                setLoading(true);
+                void syncAccessRequest();
+              }}
+              className="px-4 py-2 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 cursor-pointer"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="px-4 py-2 rounded-xl border border-neutral-300 text-neutral-700 text-sm font-medium hover:bg-neutral-50 cursor-pointer"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
   if (!requestDoc || showResubmitModal) {
     return (
       <main className="min-h-dvh w-full bg-red-50/40 flex items-center justify-center p-6">
         <VerificationGateModal
-          initialUser={{ uid: user.uid, email: user.email || '' }}
+          initialUser={{ uid: user.id, email: user.email || '' }}
           onClose={() => setShowResubmitModal(false)}
-          onSubmitted={() => setShowResubmitModal(false)}
+          onSubmitted={() => {
+            setShowResubmitModal(false);
+            void syncAccessRequest();
+          }}
         />
       </main>
     );
@@ -68,7 +172,7 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
   if (requestDoc.status === 'approved') {
     return (
       <BasicsCommunitiesQuiz
-        uid={user.uid}
+        uid={user.id}
         userName={requestDoc.name}
         userEmail={requestDoc.email}
         onSignOut={handleSignOut}

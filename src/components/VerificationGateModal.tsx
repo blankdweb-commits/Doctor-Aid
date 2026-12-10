@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { signInWithPopup } from 'firebase/auth';
 import {
   Camera,
   CheckCircle2,
@@ -10,13 +9,18 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import { auth, googleProvider } from '../firebase';
+import {
+  getSupabaseClient,
+  isSupabaseConfigured,
+  isUserEmailVerified,
+} from '../supabase';
 import {
   reportCameraBlockedFeedback,
   submitAccessRequest,
   uploadMedia,
 } from '../services/accessService';
 import { isAdminEmail, validateVerificationForm } from '../utils/bookGate';
+import { savePendingVerification } from '../utils/pendingVerificationStore';
 
 interface VerificationGateModalProps {
   onClose: () => void;
@@ -368,6 +372,13 @@ export function VerificationGateModal({
       return;
     }
 
+    if (!isSupabaseConfigured) {
+      setSubmitError(
+        'Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Settings -> Secrets and run supabase/schema.sql.',
+      );
+      return;
+    }
+
     setIsSubmitting(true);
     try {
       let uploadPhoto: Blob;
@@ -385,56 +396,90 @@ export function VerificationGateModal({
         uploadRecording = live.recording;
       }
 
-      let currentUser = auth.currentUser;
-      if (!currentUser) {
-        const result = await signInWithPopup(auth, googleProvider);
-        currentUser = result.user;
-      }
+      const supabase = getSupabaseClient();
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
 
-      if (!currentUser.email) {
-        throw new Error('Verified Google email is required.');
-      }
+      if (session?.user && session.access_token) {
+        const currentUser = session.user;
+        if (!currentUser.email) {
+          throw new Error('Verified Google email is required.');
+        }
 
-      if (isAdminEmail(currentUser.email, currentUser.emailVerified)) {
+        if (isAdminEmail(currentUser.email, isUserEmailVerified(currentUser))) {
+          stopMediaStream();
+          onSubmitted();
+          return;
+        }
+
+        const [photoUrl, recordingUrl] = await Promise.all([
+          uploadMedia(session.access_token, 'photo', uploadPhoto),
+          uploadMedia(session.access_token, 'recording', uploadRecording),
+        ]);
+
+        await submitAccessRequest({
+          uid: currentUser.id,
+          email: currentUser.email,
+          name,
+          info,
+          photoUrl,
+          recordingUrl,
+        });
+
         stopMediaStream();
         onSubmitted();
         return;
       }
 
-      const idToken = await currentUser.getIdToken(true);
-      const [photoUrl, recordingUrl] = await Promise.all([
-        uploadMedia(idToken, 'photo', uploadPhoto),
-        uploadMedia(idToken, 'recording', uploadRecording),
-      ]);
-
-      await submitAccessRequest({
-        uid: currentUser.uid,
-        email: currentUser.email,
-        name,
-        info,
-        photoUrl,
-        recordingUrl,
+      await savePendingVerification({
+        name: name.trim(),
+        info: info.trim(),
+        photoBlob: uploadPhoto,
+        recordingBlob: uploadRecording,
+        createdAt: Date.now(),
       });
 
       stopMediaStream();
-      onSubmitted();
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo: window.location.origin,
+        },
+      });
+      if (error) {
+        throw error;
+      }
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : 'Unable to complete sign-in.');
-    } finally {
       setIsSubmitting(false);
     }
   };
 
   const handleAdminSignIn = async () => {
     setSubmitError(null);
+    if (!isSupabaseConfigured) {
+      setSubmitError(
+        'Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Settings -> Secrets and run supabase/schema.sql.',
+      );
+      return;
+    }
+
     setIsSubmitting(true);
     try {
-      await signInWithPopup(auth, googleProvider);
+      const supabase = getSupabaseClient();
       stopMediaStream();
-      onSubmitted();
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo: window.location.origin,
+        },
+      });
+      if (error) {
+        throw error;
+      }
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : 'Sign-in was cancelled.');
-    } finally {
       setIsSubmitting(false);
     }
   };
@@ -473,6 +518,21 @@ export function VerificationGateModal({
             </button>
           )}
         </div>
+
+        {!isSupabaseConfigured && (
+          <div
+            role="status"
+            className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 space-y-1"
+          >
+            <p className="font-semibold">Supabase connection required</p>
+            <p>
+              Set <code className="font-mono">VITE_SUPABASE_URL</code> and{' '}
+              <code className="font-mono">VITE_SUPABASE_ANON_KEY</code> in Settings → Secrets,
+              enable Google Auth in Supabase, and run{' '}
+              <code className="font-mono">supabase/schema.sql</code> to activate Sign In.
+            </p>
+          </div>
+        )}
 
         <form onSubmit={handleSubmitAndSignIn} className="space-y-4">
           <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-4 space-y-3">
@@ -703,7 +763,7 @@ export function VerificationGateModal({
 
           <button
             type="submit"
-            disabled={!validation.valid || isSubmitting}
+            disabled={!validation.valid || isSubmitting || !isSupabaseConfigured}
             className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
           >
             {isSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
@@ -717,8 +777,8 @@ export function VerificationGateModal({
             <button
               type="button"
               onClick={handleAdminSignIn}
-              disabled={isSubmitting}
-              className="inline-flex items-center gap-1.5 font-medium text-neutral-700 hover:text-red-700 transition-colors cursor-pointer"
+              disabled={isSubmitting || !isSupabaseConfigured}
+              className="inline-flex items-center gap-1.5 font-medium text-neutral-700 hover:text-red-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
             >
               <ShieldCheck className="w-3.5 h-3.5" />
               Admin Sign In

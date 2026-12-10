@@ -4,8 +4,8 @@
  */
 
 import { useEffect, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
-import { auth } from './firebase';
+import type { User } from '@supabase/supabase-js';
+import { isSupabaseConfigured, isUserEmailVerified, supabase } from './supabase';
 import { AccessStatusView } from './components/AccessStatusView';
 import { AdminDashboard } from './components/AdminDashboard';
 import { VerificationGateModal } from './components/VerificationGateModal';
@@ -19,7 +19,7 @@ import {
 } from './utils/bookGate';
 
 export default function App() {
-  const [authReady, setAuthReady] = useState(false);
+  const [authReady, setAuthReady] = useState(!isSupabaseConfigured);
   const [user, setUser] = useState<User | null>(null);
 
   const [pageColor, setPageColor] = useState<BookPageColor>('neutral');
@@ -28,11 +28,30 @@ export default function App() {
   const [showSignInModal, setShowSignInModal] = useState(false);
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
-      setUser(nextUser);
+    if (!isSupabaseConfigured || !supabase) {
+      setAuthReady(true);
+      return;
+    }
+
+    let active = true;
+    void supabase.auth.getSession().then(({ data }) => {
+      if (!active) return;
+      setUser(data.session?.user ?? null);
       setAuthReady(true);
     });
-    return unsubscribe;
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!active) return;
+      setUser(session?.user ?? null);
+      setAuthReady(true);
+    });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
   }, []);
 
   useEffect(() => {
@@ -71,7 +90,7 @@ export default function App() {
   };
 
   if (authReady && user) {
-    if (isAdminEmail(user.email, user.emailVerified)) {
+    if (isAdminEmail(user.email, isUserEmailVerified(user))) {
       return <AdminDashboard adminUser={user} onResetToBook={resetToBook} />;
     }
     return <AccessStatusView user={user} onResetToBook={resetToBook} />;

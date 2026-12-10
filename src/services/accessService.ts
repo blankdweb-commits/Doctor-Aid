@@ -1,12 +1,4 @@
-import {
-  doc,
-  getDoc,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  type Timestamp,
-} from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { getSupabaseClient } from '../supabase';
 
 export type AccessStatus = 'pending' | 'approved' | 'rejected';
 
@@ -18,13 +10,41 @@ export interface AccessRequestDoc {
   photoUrl: string;
   recordingUrl: string;
   status: AccessStatus;
-  reviewedBy?: string;
-  createdAt?: Timestamp | null;
-  updatedAt?: Timestamp | null;
+  reviewedBy?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface AccessRequestRow {
+  uid: string;
+  name: string;
+  email: string;
+  info: string;
+  photo_url: string;
+  recording_url: string;
+  status: AccessStatus;
+  reviewed_by?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export function mapAccessRequestRow(row: AccessRequestRow): AccessRequestDoc {
+  return {
+    uid: row.uid,
+    name: row.name,
+    email: row.email,
+    info: row.info,
+    photoUrl: row.photo_url,
+    recordingUrl: row.recording_url,
+    status: row.status,
+    reviewedBy: row.reviewed_by ?? null,
+    createdAt: row.created_at ?? null,
+    updatedAt: row.updated_at ?? null,
+  };
 }
 
 export async function uploadMedia(
-  idToken: string,
+  accessToken: string,
   kind: 'photo' | 'recording',
   blob: Blob,
 ): Promise<string> {
@@ -33,7 +53,7 @@ export async function uploadMedia(
   const res = await fetch(`/api/media/upload?kind=${kind}`, {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${idToken}`,
+      Authorization: `Bearer ${accessToken}`,
       'Content-Type': contentType,
     },
     body: blob,
@@ -49,7 +69,7 @@ export async function uploadMedia(
 }
 
 export async function fetchProtectedMediaObjectUrl(
-  idToken: string,
+  accessToken: string,
   mediaUrl: string,
 ): Promise<string> {
   if (!mediaUrl.startsWith('/api/media/')) {
@@ -57,7 +77,7 @@ export async function fetchProtectedMediaObjectUrl(
   }
   const res = await fetch(mediaUrl, {
     headers: {
-      Authorization: `Bearer ${idToken}`,
+      Authorization: `Bearer ${accessToken}`,
     },
   });
   if (!res.ok) {
@@ -65,6 +85,36 @@ export async function fetchProtectedMediaObjectUrl(
   }
   const blob = await res.blob();
   return URL.createObjectURL(blob);
+}
+
+export async function getAccessRequest(uid: string): Promise<AccessRequestDoc | null> {
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('access_requests')
+    .select('*')
+    .eq('uid', uid)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(error.message || 'Failed to fetch access request.');
+  }
+
+  return data ? mapAccessRequestRow(data as AccessRequestRow) : null;
+}
+
+export async function listAccessRequests(): Promise<AccessRequestDoc[]> {
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('access_requests')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(50);
+
+  if (error) {
+    throw new Error(error.message || 'Failed to load access requests.');
+  }
+
+  return (data || []).map((row) => mapAccessRequestRow(row as AccessRequestRow));
 }
 
 export async function submitAccessRequest(params: {
@@ -75,49 +125,51 @@ export async function submitAccessRequest(params: {
   photoUrl: string;
   recordingUrl: string;
 }): Promise<void> {
-  const docPath = `accessRequests/${params.uid}`;
-  const docRef = doc(db, 'accessRequests', params.uid);
-
+  const supabase = getSupabaseClient();
   const trimmedName = params.name.trim().slice(0, 100);
   const trimmedInfo = params.info.trim().slice(0, 500);
 
-  let existingSnap;
-  try {
-    existingSnap = await getDoc(docRef);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, docPath);
+  const { data: existing, error: fetchError } = await supabase
+    .from('access_requests')
+    .select('uid, status')
+    .eq('uid', params.uid)
+    .maybeSingle();
+
+  if (fetchError) {
+    throw new Error(fetchError.message || 'Failed to check existing access request.');
   }
 
-  if (!existingSnap.exists()) {
-    try {
-      await setDoc(docRef, {
-        uid: params.uid,
-        email: params.email,
-        name: trimmedName,
-        info: trimmedInfo,
-        photoUrl: params.photoUrl,
-        recordingUrl: params.recordingUrl,
-        status: 'pending',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, docPath);
+  if (!existing) {
+    const { error: insertError } = await supabase.from('access_requests').insert({
+      uid: params.uid,
+      email: params.email,
+      name: trimmedName,
+      info: trimmedInfo,
+      photo_url: params.photoUrl,
+      recording_url: params.recordingUrl,
+      status: 'pending',
+    });
+
+    if (insertError) {
+      throw new Error(insertError.message || 'Failed to submit access request.');
     }
     return;
   }
 
-  try {
-    await updateDoc(docRef, {
+  const { error: updateError } = await supabase
+    .from('access_requests')
+    .update({
       name: trimmedName,
       info: trimmedInfo,
-      photoUrl: params.photoUrl,
-      recordingUrl: params.recordingUrl,
+      photo_url: params.photoUrl,
+      recording_url: params.recordingUrl,
       status: 'pending',
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, docPath);
+      reviewed_by: null,
+    })
+    .eq('uid', params.uid);
+
+  if (updateError) {
+    throw new Error(updateError.message || 'Failed to update access request.');
   }
 }
 
@@ -126,15 +178,17 @@ export async function reviewAccessRequest(
   adminUid: string,
   decision: 'approved' | 'rejected',
 ): Promise<void> {
-  const docPath = `accessRequests/${requestId}`;
-  try {
-    await updateDoc(doc(db, 'accessRequests', requestId), {
+  const supabase = getSupabaseClient();
+  const { error } = await supabase
+    .from('access_requests')
+    .update({
       status: decision,
-      reviewedBy: adminUid,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, docPath);
+      reviewed_by: adminUid,
+    })
+    .eq('uid', requestId);
+
+  if (error) {
+    throw new Error(error.message || 'Failed to update access decision.');
   }
 }
 
@@ -163,10 +217,10 @@ export async function reportCameraBlockedFeedback(payload: {
   }
 }
 
-export async function fetchCameraFeedback(idToken: string): Promise<CameraFeedbackEntry[]> {
+export async function fetchCameraFeedback(accessToken: string): Promise<CameraFeedbackEntry[]> {
   const res = await fetch('/api/camera-feedback', {
     headers: {
-      Authorization: `Bearer ${idToken}`,
+      Authorization: `Bearer ${accessToken}`,
     },
   });
   if (!res.ok) {

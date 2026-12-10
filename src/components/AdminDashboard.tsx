@@ -1,10 +1,10 @@
-import { useEffect, useState } from 'react';
-import { signOut, type User } from 'firebase/auth';
-import { collection, limit, onSnapshot, orderBy, query } from 'firebase/firestore';
+import { useCallback, useEffect, useState } from 'react';
+import type { User } from '@supabase/supabase-js';
 import { AlertTriangle, Check, LogOut, ShieldCheck, X } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { getSupabaseClient } from '../supabase';
 import {
   fetchCameraFeedback,
+  listAccessRequests,
   reviewAccessRequest,
   type AccessRequestDoc,
   type AccessStatus,
@@ -27,32 +27,52 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
   const [busyId, setBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  useEffect(() => {
-    const q = query(
-      collection(db, 'accessRequests'),
-      orderBy('createdAt', 'desc'),
-      limit(50),
-    );
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const list = snapshot.docs.map((d) => d.data() as AccessRequestDoc);
-        setRequests(list);
-        setLoading(false);
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'accessRequests');
-      },
-    );
-    return unsubscribe;
+  const refreshRequests = useCallback(async () => {
+    try {
+      const list = await listAccessRequests();
+      setRequests(list);
+      setActionError(null);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to load access requests.');
+    } finally {
+      setLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    void refreshRequests();
+
+    const supabase = getSupabaseClient();
+    const channel = supabase
+      .channel('admin_access_requests')
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'access_requests',
+        },
+        () => {
+          void refreshRequests();
+        },
+      )
+      .subscribe();
+
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [refreshRequests]);
 
   useEffect(() => {
     let active = true;
     async function loadFeedback() {
       try {
-        const idToken = await adminUser.getIdToken();
-        const items = await fetchCameraFeedback(idToken);
+        const supabase = getSupabaseClient();
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
+        if (!session?.access_token) return;
+        const items = await fetchCameraFeedback(session.access_token);
         if (active) {
           setCameraFeedback(items);
         }
@@ -64,13 +84,14 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
     return () => {
       active = false;
     };
-  }, [adminUser]);
+  }, [adminUser.id]);
 
   const handleDecision = async (requestId: string, decision: 'approved' | 'rejected') => {
     setBusyId(requestId);
     setActionError(null);
     try {
-      await reviewAccessRequest(requestId, adminUser.uid, decision);
+      await reviewAccessRequest(requestId, adminUser.id, decision);
+      await refreshRequests();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to update status.');
     } finally {
@@ -79,7 +100,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
   };
 
   const handleSignOut = async () => {
-    await signOut(auth);
+    await getSupabaseClient().auth.signOut();
     onResetToBook();
   };
 

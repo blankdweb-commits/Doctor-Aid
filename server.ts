@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,12 +9,8 @@ const ADMIN_EMAIL = 'blankdweb@gmail.com';
 const PORT = Number(process.env.PORT) || 3000;
 const UPLOADS_DIR = path.resolve(process.cwd(), '.uploads');
 
-interface FirebaseConfig {
-  apiKey: string;
-}
-
-const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-const firebaseConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as FirebaseConfig;
+const SUPABASE_URL = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').replace(/\/+$/, '');
+const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '';
 
 interface VerifiedUser {
   uid: string;
@@ -46,39 +43,49 @@ const EXT_CONTENT_TYPE: Record<string, string> = {
   '.mp4': 'video/mp4',
 };
 
-async function verifyFirebaseBearerToken(authHeader: string | undefined): Promise<VerifiedUser | null> {
+async function verifySupabaseBearerToken(authHeader: string | undefined): Promise<VerifiedUser | null> {
+  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+    return null;
+  }
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return null;
   }
-  const idToken = authHeader.slice('Bearer '.length).trim();
-  if (!idToken || idToken.length > 8192) {
+  const accessToken = authHeader.slice('Bearer '.length).trim();
+  if (!accessToken || accessToken.length > 8192) {
     return null;
   }
 
   try {
-    const res = await fetch(
-      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseConfig.apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken }),
+    const res = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        apikey: SUPABASE_ANON_KEY,
       },
-    );
+    });
     if (!res.ok) {
       return null;
     }
-    const payload = (await res.json()) as {
-      users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
+    const user = (await res.json()) as {
+      id?: string;
+      email?: string;
+      email_confirmed_at?: string | null;
+      confirmed_at?: string | null;
+      user_metadata?: { email_verified?: boolean };
     };
-    const user = payload.users?.[0];
-    if (!user?.localId || !user.email || user.emailVerified !== true) {
+    const emailVerified = Boolean(
+      user.email_confirmed_at ||
+        user.confirmed_at ||
+        user.user_metadata?.email_verified === true,
+    );
+    if (!user?.id || !user.email || !emailVerified) {
       return null;
     }
-    if (!ID_PATTERN.test(user.localId)) {
+    if (!ID_PATTERN.test(user.id)) {
       return null;
     }
     return {
-      uid: user.localId,
+      uid: user.id,
       email: user.email,
       emailVerified: true,
       isAdmin: user.email === ADMIN_EMAIL,
@@ -149,7 +156,7 @@ async function startServer() {
   );
 
   app.get('/api/camera-feedback', async (req: Request, res: Response) => {
-    const verified = await verifyFirebaseBearerToken(req.headers.authorization);
+    const verified = await verifySupabaseBearerToken(req.headers.authorization);
     if (!verified) {
       res.status(401).json({ error: 'Authentication required' });
       return;
@@ -186,7 +193,7 @@ async function startServer() {
       limit: '15mb',
     }),
     async (req: Request, res: Response) => {
-      const verified = await verifyFirebaseBearerToken(req.headers.authorization);
+      const verified = await verifySupabaseBearerToken(req.headers.authorization);
       if (!verified) {
         res.status(401).json({ error: 'Authentication required' });
         return;
@@ -227,7 +234,7 @@ async function startServer() {
   );
 
   app.get('/api/media/:uid/:filename', async (req: Request, res: Response) => {
-    const verified = await verifyFirebaseBearerToken(req.headers.authorization);
+    const verified = await verifySupabaseBearerToken(req.headers.authorization);
     if (!verified) {
       res.status(401).json({ error: 'Authentication required' });
       return;
