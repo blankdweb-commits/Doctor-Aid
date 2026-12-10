@@ -1,0 +1,40 @@
+@import "tailwindcss";
+
+@keyframes book-float-pulse {
+  0%, 100% {
+    transform: translateY(0) scale(1);
+  }
+  50% {
+    transform: translateY(-14px) scale(1.04);
+  }
+}
+
+@keyframes book-page-flip {
+  0% {
+    transform: perspective(640px) rotateY(0deg) scale(1);
+  }
+  45% {
+    transform: perspective(640px) rotateY(90deg) scale(1.08);
+  }
+  100% {
+    transform: perspective(640px) rotateY(0deg) scale(1);
+  }
+}
+
+.animate-book-float {
+  animation: book-float-pulse 3.2s ease-in-out infinite;
+  will-change: transform;
+}
+
+.animate-book-flip {
+  animation: book-page-flip 0.36s ease-in-out;
+  transform-style: preserve-3d;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-book-float,
+  .animate-book-flip {
+    animation: none;
+  }
+}

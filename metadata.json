@@ -1,0 +1,6 @@
+{
+  "name": "Book Page",
+  "description": "A simple blank page with a large book emoji in the center.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
